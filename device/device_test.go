@@ -7,10 +7,12 @@ package device
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/netip"
 	"os"
 	"runtime"
@@ -201,6 +203,27 @@ func TestTwoDevicePing(t *testing.T) {
 	t.Run("ping 1.0.0.2", func(t *testing.T) {
 		pair.Send(t, Pong, nil)
 	})
+}
+
+func TestHandshakeStats(t *testing.T) {
+	pair := genTestPair(t, false)
+	initiator := pair[1].dev.LookupPeer(pair[0].dev.staticIdentity.publicKey)
+	responder := pair[0].dev.LookupPeer(pair[1].dev.staticIdentity.publicKey)
+	responder.SetEndpointFromPacket(nil) // Learn the endpoint from the initiation.
+
+	pair.Send(t, Ping, nil)
+	pair.Send(t, Pong, nil)
+	// A second initiation inside RekeyTimeout is suppressed.
+	if err := initiator.SendHandshakeInitiation(false); err != nil {
+		t.Fatal(err)
+	}
+	want := HandshakeStats{Attempts: 1, InitiatorCompletions: 1}
+	if got := initiator.HandshakeStats(); got != want {
+		t.Errorf("initiator stats = %+v, want %+v", got, want)
+	}
+	if got := responder.HandshakeStats(); got != (HandshakeStats{}) {
+		t.Errorf("unexpected responder stats: %+v", got)
+	}
 }
 
 func TestUpDown(t *testing.T) {
@@ -472,5 +495,84 @@ func TestBatchSize(t *testing.T) {
 	d.tun.device = &fakeTUNDeviceSized{128}
 	if want, got := 128, d.BatchSize(); got != want {
 		t.Errorf("expected batch size %d, got %d", want, got)
+	}
+}
+
+func TestGROReceiveOwnership(t *testing.T) {
+	d := &Device{log: NewLogger(LogLevelSilent, "")}
+	d.net.bind = &fakeBindSized{conn.IdealBatchSize}
+	d.tun.device = &fakeTUNDeviceSized{conn.IdealBatchSize}
+	d.PopulatePools()
+	d.queue.decryption = newInboundQueue()
+	d.queue.handshake = newHandshakeQueue()
+	d.net.stopping.Add(1)
+
+	// Two running peers and one that stopped before dispatch.
+	d.indexTable.Init()
+	var peers [3]Peer
+	for i := range peers {
+		p := &peers[i]
+		p.device = d
+		p.isRunning.Store(i < 2)
+		p.queue.inbound = &autodrainingInboundQueue{c: make(chan *QueueInboundElementsContainer, 2)}
+		d.indexTable.table[uint32(i)] = IndexTableEntry{peer: p, keypair: &Keypair{created: time.Now()}}
+	}
+
+	var initiation [MessageInitiationSize]byte
+	initiation[0] = MessageInitiationType
+	reads := 0
+	gro := func(storage []byte, packets [][]byte, _ []conn.Endpoint) (int, error) {
+		reads++
+		clear(storage)
+		switch reads {
+		case 1:
+			// A handshake alone should leave storage available for the next read.
+			copy(storage, initiation[:])
+			packets[0] = storage[:len(initiation):len(initiation)]
+			return 1, nil
+		case 2:
+			for i, id := range []uint32{0, 1, 0, 2} {
+				pkt := storage[:MessageTransportSize:MessageTransportSize]
+				pkt[0] = MessageTransportType
+				binary.LittleEndian.PutUint32(pkt[MessageTransportOffsetReceiver:], id)
+				packets[i] = pkt
+				storage = storage[MessageTransportSize:]
+			}
+			return 4, nil
+		default:
+			return 0, net.ErrClosed
+		}
+	}
+	recv := func([][]byte, []int, []conn.Endpoint) (int, error) { return 0, net.ErrClosed }
+	d.routineReceiveIncoming(conn.IdealBatchSize, recv, gro)
+	if h := <-d.queue.handshake.c; h.buffer != nil || !bytes.Equal(h.packet, initiation[:]) {
+		t.Fatal("queued handshake changed when receive storage was reused")
+	}
+	if len(d.queue.decryption.c) != 2 || len(peers[0].queue.inbound.c) != 1 || len(peers[1].queue.inbound.c) != 1 {
+		t.Fatal("expected one inbound container per running peer")
+	}
+	a, b := <-d.queue.decryption.c, <-d.queue.decryption.c
+	batch := a.gro
+	if batch == nil || batch != b.gro || batch.users.Load() != 2 || len(a.elems)+len(b.elems) != 3 {
+		t.Fatal("wrong ownership of shared batch")
+	}
+	for _, c := range []*QueueInboundElementsContainer{a, b} {
+		for _, elem := range c.elems {
+			if elem.buffer != nil || elem.packet[0] != MessageTransportType {
+				t.Fatal("transport packet lost its receive storage")
+			}
+			elem.packet = nil // simulate failed decryption
+		}
+		c.Unlock()
+	}
+
+	// Release through the sequential receiver and queue drain concurrently.
+	peers[0].stopping.Add(1)
+	peers[0].queue.inbound.c <- nil
+	go peers[0].RoutineSequentialReceiver(conn.IdealBatchSize)
+	d.flushInboundQueue(peers[1].queue.inbound)
+	peers[0].stopping.Wait()
+	if got := batch.users.Load(); got != 0 {
+		t.Fatalf("batch still has %d users after both peers released it", got)
 	}
 }

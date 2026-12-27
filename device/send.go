@@ -130,6 +130,13 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	peer.timersAnyAuthenticatedPacketTraversal()
 	peer.timersAnyAuthenticatedPacketSent()
 
+	peer.statsMu.Lock()
+	peer.stats.Attempts++
+	if isRetry {
+		peer.stats.Retries++
+	}
+	peer.statsMu.Unlock()
+
 	err = peer.SendBuffers([][]byte{packet})
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to send handshake initiation: %v", peer, err)

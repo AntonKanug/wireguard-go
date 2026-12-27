@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
+ * Copyright (c) Tailscale Inc & contributors
  */
 
 package tun
@@ -11,7 +12,9 @@ package tun
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -50,7 +53,8 @@ type NativeTun struct {
 	readBuff [virtioNetHdrLen + 65535]byte // if vnetHdr every read() is prefixed by virtioNetHdr
 
 	writeOpMu   sync.Mutex // writeOpMu guards toWrite, tcpGROTable
-	toWrite     []int
+	toWrite     groToWrite
+	rawConn     syscall.RawConn
 	tcpGROTable *tcpGROTable
 	udpGROTable *udpGROTable
 }
@@ -334,37 +338,97 @@ func (tun *NativeTun) nameSlow() (string, error) {
 
 func (tun *NativeTun) Write(bufs [][]byte, offset int) (int, error) {
 	tun.writeOpMu.Lock()
-	defer func() {
-		tun.tcpGROTable.reset()
-		tun.udpGROTable.reset()
-		tun.writeOpMu.Unlock()
-	}()
-	var (
-		errs  error
-		total int
-	)
-	tun.toWrite = tun.toWrite[:0]
-	if tun.vnetHdr {
-		err := handleGRO(bufs, offset, tun.tcpGROTable, tun.udpGROTable, tun.udpGSO, &tun.toWrite)
-		if err != nil {
-			return 0, err
+	defer tun.writeOpMu.Unlock()
+	var errs error
+	var total int
+	if !tun.vnetHdr {
+		for _, buf := range bufs {
+			if offset < 0 || offset > len(buf) {
+				return 0, errors.New("invalid offset")
+			}
 		}
-		offset -= virtioNetHdrLen
-	} else {
-		for i := range bufs {
-			tun.toWrite = append(tun.toWrite, i)
+		for _, buf := range bufs {
+			n, err := tun.tunFile.Write(buf[offset:])
+			if errors.Is(err, syscall.EBADFD) {
+				return total, os.ErrClosed
+			}
+			if err != nil {
+				errs = errors.Join(errs, err)
+			} else {
+				total += n
+			}
+		}
+		return total, errs
+	}
+	if len(bufs) <= conn.IdealBatchSize {
+		return tun.writeGRO(bufs, offset)
+	}
+	// A custom bind may deliver more packets than the native TUN can batch.
+	// Validate all offsets before the first write. As with a single batch,
+	// still try later packets after a recoverable write error.
+	for _, buf := range bufs {
+		if offset < virtioNetHdrLen || offset >= len(buf) {
+			return 0, errors.New("invalid offset")
 		}
 	}
-	for _, bufsI := range tun.toWrite {
-		n, err := tun.tunFile.Write(bufs[bufsI][offset:])
+	for batch := range slices.Chunk(bufs, conn.IdealBatchSize) {
+		n, err := tun.writeGRO(batch, offset)
+		total += n
+		if errors.Is(err, os.ErrClosed) {
+			return total, os.ErrClosed
+		}
+		if err != nil {
+			errs = errors.Join(errs, err)
+		}
+	}
+	return total, errs
+}
+
+func (tun *NativeTun) writeGRO(bufs [][]byte, offset int) (int, error) {
+	var errs error
+	var total int
+	defer tun.tcpGROTable.reset()
+	defer tun.udpGROTable.reset()
+	defer tun.toWrite.reset()
+	if err := handleGRO(bufs, offset, tun.tcpGROTable, tun.udpGROTable, tun.udpGSO, &tun.toWrite); err != nil {
+		return 0, err
+	}
+	for _, iov := range tun.toWrite.iovs {
+		var n int
+		var err error
+		pollErr := tun.rawConn.Write(func(fd uintptr) bool {
+			for {
+				n, err = unix.Writev(int(fd), iov)
+				if err != syscall.EINTR {
+					return err != syscall.EAGAIN
+				}
+			}
+		})
+		if pollErr != nil {
+			// RawConn.Write exposes the poller's internal close error.
+			// File.Stat translates it to the public os.ErrClosed.
+			if _, statErr := tun.tunFile.Stat(); errors.Is(statErr, os.ErrClosed) {
+				return total, os.ErrClosed
+			}
+			return total, pollErr
+		}
 		if errors.Is(err, syscall.EBADFD) {
 			return total, os.ErrClosed
 		}
 		if err != nil {
 			errs = errors.Join(errs, err)
-		} else {
-			total += n
+			continue
 		}
+		// A second write would submit the remainder as a separate TUN packet.
+		size := 0
+		for _, part := range iov {
+			size += len(part)
+		}
+		if n != size {
+			errs = errors.Join(errs, io.ErrShortWrite)
+			continue
+		}
+		total += n
 	}
 	return total, errs
 }
@@ -513,6 +577,7 @@ func (tun *NativeTun) initFromFlags(name string) error {
 	if err != nil {
 		return err
 	}
+	tun.rawConn = sc
 	if e := sc.Control(func(fd uintptr) {
 		var (
 			ifr *unix.Ifreq
@@ -590,7 +655,7 @@ func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 		statusListenersShutdown: make(chan struct{}),
 		tcpGROTable:             newTCPGROTable(),
 		udpGROTable:             newUDPGROTable(),
-		toWrite:                 make([]int, 0, conn.IdealBatchSize),
+		toWrite:                 newGROToWrite(),
 	}
 
 	name, err := tun.Name()
@@ -646,7 +711,7 @@ func CreateUnmonitoredTUNFromFD(fd int) (Device, string, error) {
 		errors:      make(chan error, 5),
 		tcpGROTable: newTCPGROTable(),
 		udpGROTable: newUDPGROTable(),
-		toWrite:     make([]int, 0, conn.IdealBatchSize),
+		toWrite:     newGROToWrite(),
 	}
 	name, err := tun.Name()
 	if err != nil {

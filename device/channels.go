@@ -92,11 +92,7 @@ func (device *Device) flushInboundQueue(q *autodrainingInboundQueue) {
 		select {
 		case elemsContainer := <-q.c:
 			elemsContainer.Lock()
-			for _, elem := range elemsContainer.elems {
-				device.PutMessageBuffer(elem.buffer)
-				device.PutInboundElement(elem)
-			}
-			device.PutInboundElementsContainer(elemsContainer)
+			device.releaseInboundBatch(elemsContainer)
 		default:
 			return
 		}

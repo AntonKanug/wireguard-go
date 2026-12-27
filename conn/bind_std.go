@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
+ * Copyright (c) Tailscale Inc & contributors
  */
 
 package conn
@@ -9,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"runtime"
@@ -206,6 +208,15 @@ func (s *StdNetBind) putMessages(msgs *[]ipv6.Message) {
 	s.msgsPool.Put(msgs)
 }
 
+// Restore one buffer per message and release all references to sent packets.
+func resetSendMessages(msgs []ipv6.Message) {
+	for i := range msgs {
+		msg := &msgs[i]
+		clear(msg.Buffers)
+		*msg = ipv6.Message{Buffers: msg.Buffers[:1], OOB: msg.OOB[:0]}
+	}
+}
+
 func (s *StdNetBind) getMessages() *[]ipv6.Message {
 	return s.msgsPool.Get().(*[]ipv6.Message)
 }
@@ -362,18 +373,11 @@ func (s *StdNetBind) Send(bufs [][]byte, endpoint Endpoint) error {
 	}
 
 	msgs := s.getMessages()
-	defer s.putMessages(msgs)
+	defer s.msgsPool.Put(msgs)
+	defer resetSendMessages((*msgs)[:min(len(bufs), len(*msgs))])
 	ua := s.udpAddrPool.Get().(*net.UDPAddr)
 	defer s.udpAddrPool.Put(ua)
-	if is6 {
-		as16 := endpoint.DstIP().As16()
-		copy(ua.IP, as16[:])
-		ua.IP = ua.IP[:16]
-	} else {
-		as4 := endpoint.DstIP().As4()
-		copy(ua.IP, as4[:])
-		ua.IP = ua.IP[:4]
-	}
+	ua.IP = append(ua.IP[:0], endpoint.DstIP().AsSlice()...)
 	ua.Port = int(endpoint.(*StdNetEndpoint).Port())
 	var (
 		retried bool
@@ -382,8 +386,9 @@ func (s *StdNetBind) Send(bufs [][]byte, endpoint Endpoint) error {
 retry:
 	if offload {
 		n := coalesceMessages(ua, endpoint.(*StdNetEndpoint), bufs, *msgs, setGSOSize)
-		err = s.send(conn, br, (*msgs)[:n])
-		if err != nil && offload && errShouldDisableUDPGSO(err) {
+		var sent int
+		sent, err = writeBatch(br, (*msgs)[:n])
+		if err != nil && errShouldDisableUDPGSO(err) {
 			offload = false
 			s.mu.Lock()
 			if is6 {
@@ -392,6 +397,7 @@ retry:
 				s.ipv4TxOffload = false
 			}
 			s.mu.Unlock()
+			bufs = retryGSO(bufs, (*msgs)[:n], sent)
 			retried = true
 			goto retry
 		}
@@ -401,7 +407,16 @@ retry:
 			(*msgs)[i].Buffers[0] = bufs[i]
 			setSrcControl(&(*msgs)[i].OOB, endpoint.(*StdNetEndpoint))
 		}
-		err = s.send(conn, br, (*msgs)[:len(bufs)])
+		if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+			_, err = writeBatch(br, (*msgs)[:len(bufs)])
+		} else {
+			for _, msg := range (*msgs)[:len(bufs)] {
+				_, _, err = conn.WriteMsgUDP(msg.Buffers[0], msg.OOB, msg.Addr.(*net.UDPAddr))
+				if err != nil {
+					break
+				}
+			}
+		}
 	}
 	if retried {
 		return ErrUDPGSODisabled{onLaddr: conn.LocalAddr().String(), RetryErr: err}
@@ -409,29 +424,31 @@ retry:
 	return err
 }
 
-func (s *StdNetBind) send(conn *net.UDPConn, pc batchWriter, msgs []ipv6.Message) error {
-	var (
-		n     int
-		err   error
-		start int
-	)
-	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
-		for {
-			n, err = pc.WriteBatch(msgs[start:], 0)
-			if err != nil || n == len(msgs[start:]) {
-				break
-			}
-			start += n
+func writeBatch(pc batchWriter, msgs []ipv6.Message) (int, error) {
+	sent := 0
+	for sent < len(msgs) {
+		n, err := pc.WriteBatch(msgs[sent:], 0)
+		if n > 0 {
+			sent += n
 		}
-	} else {
-		for _, msg := range msgs {
-			_, _, err = conn.WriteMsgUDP(msg.Buffers[0], msg.OOB, msg.Addr.(*net.UDPAddr))
-			if err != nil {
-				break
-			}
+		if err != nil {
+			return sent, err
+		}
+		if n <= 0 {
+			return sent, io.ErrNoProgress
 		}
 	}
-	return err
+	return sent, nil
+}
+
+// Each vector in a successfully sent message is one datagram.
+// Retry only the suffix, with no GSO vectors or control data.
+func retryGSO(bufs [][]byte, msgs []ipv6.Message, sent int) [][]byte {
+	for _, msg := range msgs[:sent] {
+		bufs = bufs[len(msg.Buffers):]
+	}
+	resetSendMessages(msgs)
+	return bufs
 }
 
 const (
@@ -447,12 +464,15 @@ const (
 
 type setGSOFunc func(control *[]byte, gsoSize uint16)
 
+// Adapted from tailscale/wireguard-go a5278373c5e5. Each GSO datagram
+// occupies one iovec in the batch writer, in original packet order.
 func coalesceMessages(addr *net.UDPAddr, ep *StdNetEndpoint, bufs [][]byte, msgs []ipv6.Message, setGSO setGSOFunc) int {
 	var (
-		base     = -1 // index of msg we are currently coalescing into
-		gsoSize  int  // segmentation size of msgs[base]
-		dgramCnt int  // number of dgrams coalesced into msgs[base]
-		endBatch bool // tracking flag to start a new batch on next iteration of bufs
+		base         = -1 // index of msg we are currently coalescing into
+		gsoSize      int  // segmentation size of msgs[base]
+		dgramCnt     int  // number of dgrams coalesced into msgs[base]
+		endBatch     bool // tracking flag to start a new batch on next iteration of bufs
+		coalescedLen int  // bytes coalesced into msgs[base]
 	)
 	maxPayloadLen := maxIPv4PayloadLen
 	if ep.DstIP().Is6() {
@@ -461,18 +481,16 @@ func coalesceMessages(addr *net.UDPAddr, ep *StdNetEndpoint, bufs [][]byte, msgs
 	for i, buf := range bufs {
 		if i > 0 {
 			msgLen := len(buf)
-			baseLenBefore := len(msgs[base].Buffers[0])
-			freeBaseCap := cap(msgs[base].Buffers[0]) - baseLenBefore
-			if msgLen+baseLenBefore <= maxPayloadLen &&
-				msgLen <= gsoSize &&
-				msgLen <= freeBaseCap &&
+			if msgLen+coalescedLen <= maxPayloadLen &&
+				msgLen > 0 && msgLen <= gsoSize &&
 				dgramCnt < udpSegmentMaxDatagrams &&
 				!endBatch {
-				msgs[base].Buffers[0] = append(msgs[base].Buffers[0], buf...)
+				msgs[base].Buffers = append(msgs[base].Buffers, buf)
 				if i == len(bufs)-1 {
 					setGSO(&msgs[base].OOB, uint16(gsoSize))
 				}
 				dgramCnt++
+				coalescedLen += msgLen
 				if msgLen < gsoSize {
 					// A smaller than gsoSize packet on the tail is legal, but
 					// it must end the batch.
@@ -493,6 +511,7 @@ func coalesceMessages(addr *net.UDPAddr, ep *StdNetEndpoint, bufs [][]byte, msgs
 		msgs[base].Buffers[0] = buf
 		msgs[base].Addr = addr
 		dgramCnt = 1
+		coalescedLen = len(buf)
 	}
 	return base + 1
 }

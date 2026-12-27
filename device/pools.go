@@ -55,6 +55,9 @@ func (device *Device) PopulatePools() {
 		s := make([]*QueueOutboundElement, 0, device.BatchSize())
 		return &QueueOutboundElementsContainer{elems: s}
 	})
+	device.pool.groBuffers.New = func() any {
+		return &groBuffer{data: make([]byte, 2*MaxMessageSize)}
+	}
 	device.pool.messageBuffers = NewWaitPool(PreallocatedBuffersPerPool, func() any {
 		return new([MaxMessageSize]byte)
 	})
