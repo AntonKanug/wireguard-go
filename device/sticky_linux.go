@@ -22,6 +22,7 @@ import (
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/rwcancel"
+	"golang.zx2c4.com/wireguard/tun"
 )
 
 func (device *Device) startRouteListener(bind conn.Bind) (*rwcancel.RWCancel, error) {
@@ -221,4 +222,18 @@ func createNetlinkRouteSocket() (int, error) {
 		return -1, err
 	}
 	return sock, nil
+}
+
+// Only use shared receive buffers with the standard bind and the native
+// vector writer. Custom binds and TUNs retain the original buffer contract.
+func (device *Device) groReceiver(bind conn.Bind, index int) conn.GROReceiveFunc {
+	b, ok := bind.(*conn.StdNetBind)
+	if !ok {
+		return nil
+	}
+	t, ok := device.tun.device.(*tun.NativeTun)
+	if !ok || t.BatchSize() != conn.IdealBatchSize {
+		return nil
+	}
+	return b.GROReceiver(index)
 }

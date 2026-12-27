@@ -71,6 +71,7 @@ type Device struct {
 		inboundElementsContainer  *WaitPool
 		outboundElementsContainer *WaitPool
 		messageBuffers            *WaitPool
+		groBuffers                sync.Pool
 		inboundElements           *WaitPool
 		outboundElements          *WaitPool
 	}
@@ -520,8 +521,8 @@ func (device *Device) BindUpdate() error {
 	device.queue.decryption.wg.Add(len(recvFns)) // each RoutineReceiveIncoming goroutine writes to device.queue.decryption
 	device.queue.handshake.wg.Add(len(recvFns))  // each RoutineReceiveIncoming goroutine writes to device.queue.handshake
 	batchSize := netc.bind.BatchSize()
-	for _, fn := range recvFns {
-		go device.RoutineReceiveIncoming(batchSize, fn)
+	for i, fn := range recvFns {
+		go device.routineReceiveIncoming(batchSize, fn, device.groReceiver(netc.bind, i))
 	}
 
 	device.log.Verbosef("UDP bind has been updated")

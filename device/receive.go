@@ -9,7 +9,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -26,6 +28,7 @@ type QueueHandshakeElement struct {
 }
 
 type QueueInboundElement struct {
+	frame    []byte // original packet including room for the TUN header
 	buffer   *[MaxMessageSize]byte
 	packet   []byte
 	counter  uint64
@@ -36,6 +39,30 @@ type QueueInboundElement struct {
 type QueueInboundElementsContainer struct {
 	sync.Mutex
 	elems []*QueueInboundElement
+	gro   *groBuffer
+}
+
+// A receive batch may contain data for multiple peers. Each peer's
+// container holds one reference until all its packets have been consumed.
+type groBuffer struct {
+	data  []byte
+	users atomic.Int32
+}
+
+func (device *Device) releaseInboundBatch(c *QueueInboundElementsContainer) {
+	for _, elem := range c.elems {
+		if elem.buffer != nil {
+			device.PutMessageBuffer(elem.buffer)
+		}
+		device.PutInboundElement(elem)
+	}
+	if c.gro != nil {
+		if c.gro.users.Add(-1) == 0 {
+			device.pool.groBuffers.Put(c.gro)
+		}
+		c.gro = nil
+	}
+	device.PutInboundElementsContainer(c)
 }
 
 // clearPointers clears elem fields that contain pointers.
@@ -44,6 +71,7 @@ type QueueInboundElementsContainer struct {
 // It also reduces the possible collateral damage from use-after-free bugs.
 func (elem *QueueInboundElement) clearPointers() {
 	elem.buffer = nil
+	elem.frame = nil
 	elem.packet = nil
 	elem.keypair = nil
 	elem.endpoint = nil
@@ -70,6 +98,10 @@ func (peer *Peer) keepKeyFreshReceiving() {
  * IPv4 and IPv6 (separately)
  */
 func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.ReceiveFunc) {
+	device.routineReceiveIncoming(maxBatchSize, recv, nil)
+}
+
+func (device *Device) routineReceiveIncoming(maxBatchSize int, recv conn.ReceiveFunc, gro conn.GROReceiveFunc) {
 	recvName := recv.PrettyName()
 	defer func() {
 		device.log.Verbosef("Routine: receive incoming %s - stopped", recvName)
@@ -83,7 +115,8 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 	// receive datagrams until conn is closed
 
 	var (
-		bufsArrs    = make([]*[MaxMessageSize]byte, maxBatchSize)
+		bufsArrs    []*[MaxMessageSize]byte
+		batch       *groBuffer
 		bufs        = make([][]byte, maxBatchSize)
 		err         error
 		sizes       = make([]int, maxBatchSize)
@@ -93,21 +126,31 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 		elemsByPeer = make(map[*Peer]*QueueInboundElementsContainer, maxBatchSize)
 	)
 
-	for i := range bufsArrs {
-		bufsArrs[i] = device.GetMessageBuffer()
-		bufs[i] = bufsArrs[i][:]
+	if gro == nil {
+		bufsArrs = make([]*[MaxMessageSize]byte, maxBatchSize)
+		for i := range bufsArrs {
+			bufsArrs[i] = device.GetMessageBuffer()
+			bufs[i] = bufsArrs[i][:]
+		}
 	}
-
 	defer func() {
-		for i := 0; i < maxBatchSize; i++ {
-			if bufsArrs[i] != nil {
-				device.PutMessageBuffer(bufsArrs[i])
-			}
+		for _, b := range bufsArrs {
+			device.PutMessageBuffer(b)
+		}
+		if batch != nil {
+			device.pool.groBuffers.Put(batch)
 		}
 	}()
 
 	for {
-		count, err = recv(bufs, sizes, endpoints)
+		if gro == nil {
+			count, err = recv(bufs, sizes, endpoints)
+		} else {
+			if batch == nil {
+				batch = device.pool.groBuffers.Get().(*groBuffer)
+			}
+			count, err = gro(batch.data, bufs, endpoints)
+		}
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -126,14 +169,15 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 		deathSpiral = 0
 
 		// handle each packet in the batch
-		for i, size := range sizes[:count] {
-			if size < MinMessageSize {
+		for i := 0; i < count; i++ {
+			packet := bufs[i]
+			if gro == nil {
+				packet = bufsArrs[i][:sizes[i]]
+			}
+			if len(packet) < MinMessageSize {
 				continue
 			}
 
-			// check size of packet
-
-			packet := bufsArrs[i][:size]
 			msgType := binary.LittleEndian.Uint32(packet[:4])
 
 			switch msgType {
@@ -169,7 +213,7 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 				peer := value.peer
 				elem := device.GetInboundElement()
 				elem.packet = packet
-				elem.buffer = bufsArrs[i]
+				elem.frame = packet
 				elem.keypair = keypair
 				elem.endpoint = endpoints[i]
 				elem.counter = 0
@@ -181,8 +225,11 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 					elemsByPeer[peer] = elemsForPeer
 				}
 				elemsForPeer.elems = append(elemsForPeer.elems, elem)
-				bufsArrs[i] = device.GetMessageBuffer()
-				bufs[i] = bufsArrs[i][:]
+				if gro == nil {
+					elem.buffer = bufsArrs[i]
+					bufsArrs[i] = device.GetMessageBuffer()
+					bufs[i] = bufsArrs[i][:]
+				}
 				continue
 
 			// otherwise it is a fixed size & handshake related packet
@@ -207,28 +254,41 @@ func (device *Device) RoutineReceiveIncoming(maxBatchSize int, recv conn.Receive
 				continue
 			}
 
+			h := QueueHandshakeElement{msgType: msgType, packet: packet, endpoint: endpoints[i]}
+			if gro != nil {
+				// A queued handshake must not pin the entire receive batch.
+				h.packet = slices.Clone(packet)
+			} else {
+				h.buffer = bufsArrs[i]
+			}
 			select {
-			case device.queue.handshake.c <- QueueHandshakeElement{
-				msgType:  msgType,
-				buffer:   bufsArrs[i],
-				packet:   packet,
-				endpoint: endpoints[i],
-			}:
-				bufsArrs[i] = device.GetMessageBuffer()
-				bufs[i] = bufsArrs[i][:]
+			case device.queue.handshake.c <- h:
+				if gro == nil {
+					bufsArrs[i] = device.GetMessageBuffer()
+					bufs[i] = bufsArrs[i][:]
+				}
 			default:
 			}
 		}
+		if gro != nil {
+			// Shorter reads must not retain views of older batches.
+			clear(bufs[:count])
+			clear(endpoints[:count])
+		}
+		// Set the complete count before publishing the first container.
+		// Empty batches remain owned by this reader.
+		shared := batch
+		if batch != nil && len(elemsByPeer) != 0 {
+			batch.users.Store(int32(len(elemsByPeer)))
+			batch = nil
+		}
 		for peer, elemsContainer := range elemsByPeer {
+			elemsContainer.gro = shared
 			if peer.isRunning.Load() {
 				peer.queue.inbound.c <- elemsContainer
 				device.queue.decryption.c <- elemsContainer
 			} else {
-				for _, elem := range elemsContainer.elems {
-					device.PutMessageBuffer(elem.buffer)
-					device.PutInboundElement(elem)
-				}
-				device.PutInboundElementsContainer(elemsContainer)
+				device.releaseInboundBatch(elemsContainer)
 			}
 			delete(elemsByPeer, peer)
 		}
@@ -429,7 +489,9 @@ func (device *Device) RoutineHandshake(id int) {
 			peer.SendKeepalive()
 		}
 	skip:
-		device.PutMessageBuffer(elem.buffer)
+		if elem.buffer != nil {
+			device.PutMessageBuffer(elem.buffer)
+		}
 	}
 }
 
@@ -514,7 +576,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 				continue
 			}
 
-			bufs = append(bufs, elem.buffer[:MessageTransportOffsetContent+len(elem.packet)])
+			bufs = append(bufs, elem.frame[:MessageTransportOffsetContent+len(elem.packet)])
 		}
 
 		peer.rxBytes.Add(rxBytesLen)
@@ -533,11 +595,8 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 				device.log.Errorf("Failed to write packets to TUN device: %v", err)
 			}
 		}
-		for _, elem := range elemsContainer.elems {
-			device.PutMessageBuffer(elem.buffer)
-			device.PutInboundElement(elem)
-		}
+		clear(bufs)
 		bufs = bufs[:0]
-		device.PutInboundElementsContainer(elemsContainer)
+		device.releaseInboundBatch(elemsContainer)
 	}
 }
