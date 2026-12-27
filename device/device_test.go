@@ -203,6 +203,27 @@ func TestTwoDevicePing(t *testing.T) {
 	})
 }
 
+func TestHandshakeStats(t *testing.T) {
+	pair := genTestPair(t, false)
+	initiator := pair[1].dev.LookupPeer(pair[0].dev.staticIdentity.publicKey)
+	responder := pair[0].dev.LookupPeer(pair[1].dev.staticIdentity.publicKey)
+	responder.SetEndpointFromPacket(nil) // Learn the endpoint from the initiation.
+
+	pair.Send(t, Ping, nil)
+	pair.Send(t, Pong, nil)
+	// A second initiation inside RekeyTimeout is suppressed.
+	if err := initiator.SendHandshakeInitiation(false); err != nil {
+		t.Fatal(err)
+	}
+	want := HandshakeStats{Attempts: 1, InitiatorCompletions: 1}
+	if got := initiator.HandshakeStats(); got != want {
+		t.Errorf("initiator stats = %+v, want %+v", got, want)
+	}
+	if got := responder.HandshakeStats(); got != (HandshakeStats{}) {
+		t.Errorf("unexpected responder stats: %+v", got)
+	}
+}
+
 func TestUpDown(t *testing.T) {
 	goroutineLeakCheck(t)
 	const itrials = 50

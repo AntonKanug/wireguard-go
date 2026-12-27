@@ -306,6 +306,10 @@ func (device *Device) RoutineHandshake(id int) {
 				device.log.Verbosef("Receiving cookie response from %s", elem.endpoint.DstToString())
 				if !peer.cookieGenerator.ConsumeReply(&reply) {
 					device.log.Verbosef("Could not decrypt invalid cookie response")
+				} else {
+					peer.statsMu.Lock()
+					peer.stats.CookieReplies++
+					peer.statsMu.Unlock()
 				}
 			}
 
@@ -419,6 +423,9 @@ func (device *Device) RoutineHandshake(id int) {
 
 			peer.timersSessionDerived()
 			peer.timersHandshakeComplete()
+			peer.statsMu.Lock()
+			peer.stats.InitiatorCompletions++
+			peer.statsMu.Unlock()
 			peer.SendKeepalive()
 		}
 	skip:
