@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
+ * Copyright (c) Tailscale Inc & contributors
  */
 
 package netstack
@@ -120,17 +121,22 @@ func (tun *netTun) Events() <-chan tun.Event {
 	return tun.events
 }
 
-func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
-	view, ok := <-tun.incomingPacket
+func (t *netTun) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
+	view, ok := <-t.incomingPacket
 	if !ok {
 		return 0, os.ErrClosed
 	}
 
-	n, err := view.Read(buf[0][offset:])
+	dst := slab[tun.ReadPacketSpacing : len(slab)-tun.ReadPacketSpacing]
+	if view.Size() > len(dst) {
+		return 0, tun.ErrTooManySegments
+	}
+	n, err := view.Read(dst)
 	if err != nil {
 		return 0, err
 	}
-	sizes[0] = n
+	packets[0].Size = n
+	packets[0].Offset = tun.ReadPacketSpacing
 	return 1, nil
 }
 

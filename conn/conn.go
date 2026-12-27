@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
+ * Copyright (c) Tailscale Inc & contributors
  */
 
 // Package conn implements WireGuard's network connections.
@@ -19,13 +20,27 @@ const (
 	IdealBatchSize = 128 // maximum number of packets handled per read and write
 )
 
-// A ReceiveFunc receives at least one packet from the network and writes them
-// into packets. On a successful read it returns the number of elements of
-// sizes, packets, and endpoints that should be evaluated. Some elements of
-// sizes may be zero, and callers should ignore them. Callers must pass a sizes
-// and eps slice with a length greater than or equal to the length of packets.
-// These lengths must not exceed the length of the associated Bind.BatchSize().
-type ReceiveFunc func(packets [][]byte, sizes []int, eps []Endpoint) (n int, err error)
+// ReceivedPacket describes a packet read by a [ReceiveFunc].
+type ReceivedPacket struct {
+	// Offset is the starting byte offset.
+	Offset int
+	// Size is the size of the packet.
+	Size int
+	// Endpoint is the associated [Endpoint].
+	Endpoint Endpoint
+}
+
+// Bytes returns a view into slab with capacity limited to this packet.
+func (r *ReceivedPacket) Bytes(slab []byte) []byte {
+	return slab[r.Offset : r.Offset+r.Size : r.Offset+r.Size]
+}
+
+// A ReceiveFunc writes packets into slab and returns the number of descriptors
+// populated in packets. Callers must supply [Bind.BatchSize] descriptors and
+// keep slab alive and unreused until all of the packets have been consumed.
+// Each descriptor must identify a distinct writable range in slab. The caller
+// may modify packets in place and retain endpoints across subsequent reads.
+type ReceiveFunc func(slab []byte, packets []ReceivedPacket) (n int, err error)
 
 // A Bind listens on a port for both IPv6 and IPv4 UDP traffic.
 //
@@ -52,8 +67,8 @@ type Bind interface {
 	// ParseEndpoint creates a new endpoint from a string.
 	ParseEndpoint(s string) (Endpoint, error)
 
-	// BatchSize is the number of buffers expected to be passed to
-	// the ReceiveFuncs, and the maximum expected to be passed to SendBatch.
+	// BatchSize is the number of packet descriptors passed to a ReceiveFunc
+	// and the maximum number of buffers passed to Send.
 	BatchSize() int
 }
 
