@@ -2,7 +2,11 @@ package conn
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
+	"os"
+	"runtime"
+	"syscall"
 	"testing"
 
 	"golang.org/x/net/ipv6"
@@ -33,6 +37,10 @@ func mockSetGSOSize(control *[]byte, gsoSize uint16) {
 }
 
 func Test_coalesceMessages(t *testing.T) {
+	many := make([][]byte, udpSegmentMaxDatagrams+1)
+	for i := range many {
+		many[i] = []byte{byte(i)}
+	}
 	cases := []struct {
 		name     string
 		buffs    [][]byte
@@ -82,8 +90,30 @@ func Test_coalesceMessages(t *testing.T) {
 				make([]byte, 2, 2),
 				make([]byte, 2, 2),
 			},
-			wantLens: []int{4, 2},
-			wantGSO:  []int{2, 0},
+			wantLens: []int{6},
+			wantGSO:  []int{2},
+		},
+		{
+			name: "payload limit includes every vector",
+			buffs: [][]byte{
+				make([]byte, 24000),
+				make([]byte, 24000),
+				make([]byte, 24000),
+			},
+			wantLens: []int{48000, 24000},
+			wantGSO:  []int{24000, 0},
+		},
+		{
+			name:     "datagram limit",
+			buffs:    many,
+			wantLens: []int{udpSegmentMaxDatagrams, 1},
+			wantGSO:  []int{1, 0},
+		},
+		{
+			name:     "empty datagram stays separate",
+			buffs:    [][]byte{{1}, {}, {2}},
+			wantLens: []int{1, 0, 1},
+			wantGSO:  []int{0, 0, 0},
 		},
 	}
 
@@ -102,13 +132,22 @@ func Test_coalesceMessages(t *testing.T) {
 			if got != len(tt.wantLens) {
 				t.Fatalf("got len %d want: %d", got, len(tt.wantLens))
 			}
+			next := 0
 			for i := 0; i < got; i++ {
 				if msgs[i].Addr != addr {
 					t.Errorf("msgs[%d].Addr != passed addr", i)
 				}
-				gotLen := len(msgs[i].Buffers[0])
+				gotLen := 0
+				for _, part := range msgs[i].Buffers {
+					if next >= len(tt.buffs) || len(part) != len(tt.buffs[next]) ||
+						len(part) > 0 && &part[0] != &tt.buffs[next][0] {
+						t.Fatalf("unexpected iovec for datagram %d", next)
+					}
+					next++
+					gotLen += len(part)
+				}
 				if gotLen != tt.wantLens[i] {
-					t.Errorf("len(msgs[%d].Buffers[0]) %d != %d", i, gotLen, tt.wantLens[i])
+					t.Errorf("msgs[%d] payload length %d != %d", i, gotLen, tt.wantLens[i])
 				}
 				gotGSO, err := mockGetGSOSize(msgs[i].OOB)
 				if err != nil {
@@ -118,7 +157,67 @@ func Test_coalesceMessages(t *testing.T) {
 					t.Errorf("msgs[%d] gsoSize %d != %d", i, gotGSO, tt.wantGSO[i])
 				}
 			}
+			if next != len(tt.buffs) {
+				t.Fatalf("got %d datagrams, want %d", next, len(tt.buffs))
+			}
 		})
+	}
+}
+
+type partialBatchWriter struct{}
+
+func (partialBatchWriter) WriteBatch(msgs []ipv6.Message, flags int) (int, error) {
+	if len(msgs) == 2 {
+		return 1, nil
+	}
+	return -1, &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("sendmmsg", syscall.EIO)}
+}
+
+func TestGSOMessageReuse(t *testing.T) {
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 1}
+	ep := &StdNetEndpoint{AddrPort: addr.AddrPort()}
+	bufs := [][]byte{{1, 2}, {3, 4}, {5}, {6, 7}, {8, 9}}
+	bind := NewStdNetBind().(*StdNetBind)
+	msgs := (*bind.getMessages())[:len(bufs)]
+	for i := range msgs {
+		msgs[i].OOB = make([]byte, 0, 2)
+	}
+	n := coalesceMessages(addr, ep, bufs, msgs, mockSetGSOSize)
+	if n != 2 || len(msgs[0].Buffers) != 3 || len(msgs[1].Buffers) != 2 {
+		t.Fatal("expected two coalesced messages")
+	}
+	sent, err := writeBatch(partialBatchWriter{}, msgs[:n])
+	if sent != 1 || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("writeBatch = (%d, %v), want (1, EIO)", sent, err)
+	}
+	if runtime.GOOS == "linux" && (!errShouldDisableUDPGSO(err) || errShouldDisableUDPGSO(os.NewSyscallError("sendmmsg", syscall.EINVAL))) {
+		t.Fatal("unexpected GSO fallback decision")
+	}
+	vectors := [][][]byte{msgs[0].Buffers, msgs[1].Buffers}
+	retry := retryGSO(bufs, msgs[:n], sent)
+	if len(retry) != 2 || &retry[0][0] != &bufs[3][0] || &retry[1][0] != &bufs[4][0] {
+		t.Fatal("retry must contain only the two unsent datagrams")
+	}
+	for _, group := range vectors {
+		for _, v := range group {
+			if v != nil {
+				t.Fatal("reset retained packet buffer")
+			}
+		}
+	}
+	// A retry must send exactly one original datagram per message.
+	for i := range retry {
+		msg := &msgs[i]
+		if len(msg.Buffers) != 1 || len(msg.OOB) != 0 || msg.Addr != nil {
+			t.Fatalf("message %d retained GSO state", i)
+		}
+		msg.Buffers[0] = retry[i]
+	}
+	resetSendMessages(msgs)
+	for i := range msgs {
+		if msgs[i].Buffers[0] != nil {
+			t.Fatalf("message %d retained retry buffer", i)
+		}
 	}
 }
 
