@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
  * Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
+ * Copyright (c) Tailscale Inc & contributors
  */
 
 package tuntest
@@ -110,13 +111,18 @@ type chTun struct {
 
 func (t *chTun) File() *os.File { return nil }
 
-func (t *chTun) Read(packets [][]byte, sizes []int, offset int) (int, error) {
+func (t *chTun) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
 	select {
 	case <-t.c.closed:
 		return 0, os.ErrClosed
 	case msg := <-t.c.Outbound:
-		n := copy(packets[0][offset:], msg)
-		sizes[0] = n
+		dst := slab[tun.ReadPacketSpacing : len(slab)-tun.ReadPacketSpacing]
+		if len(msg) > len(dst) {
+			return 0, tun.ErrTooManySegments
+		}
+		n := copy(dst, msg)
+		packets[0].Offset = tun.ReadPacketSpacing
+		packets[0].Size = n
 		return 1, nil
 	}
 }

@@ -25,6 +25,9 @@ type Peer struct {
 	rxBytes           atomic.Uint64  // bytes received from peer
 	lastHandshakeNano atomic.Int64   // nano seconds since epoch
 
+	statsMu sync.Mutex
+	stats   HandshakeStats
+
 	endpoint struct {
 		sync.Mutex
 		val            conn.Endpoint
@@ -56,6 +59,21 @@ type Peer struct {
 	cookieGenerator             CookieGenerator
 	trieEntries                 list.List
 	persistentKeepaliveInterval atomic.Uint32
+}
+
+// HandshakeStats counts handshake events over the lifetime of a peer.
+type HandshakeStats struct {
+	Attempts             uint64 // initiation send attempts, including retries and send errors
+	Retries              uint64 // attempts marked as retries
+	InitiatorCompletions uint64 // sessions derived from authenticated responses
+	CookieReplies        uint64 // valid cookie replies received
+}
+
+// HandshakeStats returns a consistent snapshot of the peer's handshake counters.
+func (peer *Peer) HandshakeStats() HandshakeStats {
+	peer.statsMu.Lock()
+	defer peer.statsMu.Unlock()
+	return peer.stats
 }
 
 func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {

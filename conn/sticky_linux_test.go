@@ -9,12 +9,16 @@ package conn
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"runtime"
 	"testing"
+	"time"
 	"unsafe"
 
+	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
 
@@ -263,4 +267,93 @@ func Test_listenConfig(t *testing.T) {
 			t.Logf("listenConfig() does not set IPV6_RECVPKTINFO on %s", runtime.GOOS)
 		}
 	})
+}
+
+func TestStdNetBindReceiverLoopback(t *testing.T) {
+	b := NewStdNetBind().(*StdNetBind)
+	defer b.Close()
+	packets := make([]ReceivedPacket, IdealBatchSize)
+	loopback := netip.MustParseAddr("127.0.0.1")
+	var old ReceiveFunc
+	var first []byte
+	var firstEP *StdNetEndpoint
+	for _, payload := range []string{"first", "second"} {
+		fns, port, err := b.Open(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.ipv4 == nil {
+			t.Skip("IPv4 UDP unavailable")
+		}
+		recv := fns[0]
+		if err := b.ipv4.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		sender, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: loopback.AsSlice(), Port: int(port)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sender.Close()
+		if _, err := sender.Write([]byte(payload)); err != nil {
+			t.Fatal(err)
+		}
+		storage := make([]byte, 2*65535)
+		if old != nil {
+			// The old callback must not consume the new socket's datagram.
+			if n, err := old(storage, packets); n != 0 || !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("old receiver returned (%d, %v), want (0, net.ErrClosed)", n, err)
+			}
+		}
+		n, err := recv(storage, packets)
+		if err != nil || n != 1 || string(packets[0].Bytes(storage)) != payload {
+			t.Fatalf("receive %q: n=%d err=%v", payload, n, err)
+		}
+		ep := packets[0].Endpoint.(*StdNetEndpoint)
+		if ep.DstIP().Unmap() != loopback || int(ep.Port()) != sender.LocalAddr().(*net.UDPAddr).Port || ep.SrcIP() != loopback || ep.SrcIfidx() <= 0 {
+			t.Fatalf("bad endpoint or IP_PKTINFO: dst=%v src=%v ifindex=%d", ep.AddrPort, ep.SrcIP(), ep.SrcIfidx())
+		}
+		if old == nil {
+			old, first, firstEP = recv, packets[0].Bytes(storage), ep
+		} else {
+			ep.ClearSrc()
+			if string(first) != "first" || firstEP.SrcIP() != loopback || firstEP.SrcIfidx() <= 0 {
+				t.Fatal("reusing the receiver outputs changed the first packet or source")
+			}
+		}
+		if err := b.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestGROPacketViews(t *testing.T) {
+	var ep StdNetEndpoint
+	local := netip.MustParseAddr("127.0.0.1")
+	setSrc(&ep, local, 5)
+	data := []byte("abcdefg")
+	addr := &net.UDPAddr{IP: local.AsSlice(), Port: 1234}
+	messages := []ipv6.Message{{Buffers: [][]byte{data}, N: len(data), Addr: addr, OOB: ep.src, NN: len(ep.src)}}
+	packets := make([]ReceivedPacket, 3)
+	size := func([]byte) (int, error) { return 3, nil }
+	n, err := fillReceivedPackets(messages, maxDatagramSize, packets, true, size)
+	if n != 3 || err != nil {
+		t.Fatalf("fillReceivedPackets: %d, %v", n, err)
+	}
+	for i, want := range []string{"abc", "def", "g"} {
+		p := packets[i].Bytes(data)
+		if string(p) != want || cap(p) != len(p) || &p[0] != &data[3*i] {
+			t.Fatalf("packet %d is not a clipped view", i)
+		}
+		if packets[i].Endpoint.SrcIP() != local || packets[i].Endpoint.DstToString() != addr.String() {
+			t.Fatalf("wrong endpoint %d", i)
+		}
+		packets[i].Endpoint.ClearSrc()
+	}
+	if _, err := fillReceivedPackets(messages, maxDatagramSize, packets[:2], true, size); !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatal("accepted too many segments")
+	}
+	messages[0].N++
+	if _, err := fillReceivedPackets(messages, maxDatagramSize, packets, true, size); !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatal("accepted truncated datagram")
+	}
 }

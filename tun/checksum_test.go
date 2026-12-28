@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
 
 func checksumRef(b []byte, initial uint16) uint16 {
@@ -48,6 +46,22 @@ func TestChecksum(t *testing.T) {
 	}
 }
 
+func TestChecksumWideInitial(t *testing.T) {
+	data := make([]byte, 65536)
+	rand.New(rand.NewSource(1)).Read(data)
+	for _, initial := range []uint64{0xffff, 0x10000, 0x123456789abcdef0, ^uint64(0)} {
+		var seed [8]byte
+		binary.BigEndian.PutUint64(seed[:], initial)
+		for _, n := range []int{0, 1, 20, 255, 256, 257, 65535} {
+			b := data[1 : 1+n]
+			want := checksumRef(b, checksumRef(seed[:], 0))
+			if got := checksum(b, initial); got != want {
+				t.Fatalf("length %d, initial %#x: checksum %#x, want %#x", n, initial, got, want)
+			}
+		}
+	}
+}
+
 func TestPseudoHeaderChecksum(t *testing.T) {
 	for _, addrLen := range []int{4, 16} {
 		for length := 0; length <= 9001; length++ {
@@ -58,12 +72,14 @@ func TestPseudoHeaderChecksum(t *testing.T) {
 			rng.Read(srcAddr)
 			rng.Read(dstAddr)
 			rng.Read(buf)
-			phSum := pseudoHeaderChecksumNoFold(unix.IPPROTO_TCP, srcAddr, dstAddr, uint16(length))
-			csum := checksum(buf, phSum)
-			phSumRef := pseudoHeaderChecksumRefNoFold(unix.IPPROTO_TCP, srcAddr, dstAddr, uint16(length))
-			csumRef := checksumRef(buf, phSumRef)
-			if csum != csumRef {
-				t.Error("Expected checksumRef", csumRef, "got", csum)
+			for _, proto := range []uint8{6, 17} { // TCP and UDP
+				phSum := pseudoHeaderChecksumNoFold(proto, srcAddr, dstAddr, uint16(length))
+				csum := checksum(buf, phSum)
+				phSumRef := pseudoHeaderChecksumRefNoFold(proto, srcAddr, dstAddr, uint16(length))
+				csumRef := checksumRef(buf, phSumRef)
+				if csum != csumRef {
+					t.Errorf("protocol %d, address bytes %d, length %d: checksum %#x, want %#x", proto, addrLen, length, csum, csumRef)
+				}
 			}
 		}
 	}
