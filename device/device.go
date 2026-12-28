@@ -67,6 +67,8 @@ type Device struct {
 	indexTable    IndexTable
 	cookieChecker CookieChecker
 
+	acceptAnySource atomic.Bool
+
 	pool struct {
 		inboundElementsContainer  *WaitPool
 		outboundElementsContainer *WaitPool
@@ -336,6 +338,14 @@ func (device *Device) BatchSize() int {
 		size = dSize
 	}
 	return size
+}
+
+// SetAcceptAnySource allows every authenticated peer to send packets with any
+// inner source address. Enable it only when all peers are trusted gateways.
+// By default, AllowedIPs restricts incoming sources. It always selects the peer
+// for outgoing packets. Changes take effect on subsequent receive batches.
+func (device *Device) SetAcceptAnySource(accept bool) {
+	device.acceptAnySource.Store(accept)
 }
 
 func (device *Device) LookupPeer(pk NoisePublicKey) *Peer {

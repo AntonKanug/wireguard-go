@@ -203,6 +203,98 @@ func TestTwoDevicePing(t *testing.T) {
 	})
 }
 
+func TestAcceptAnySource(t *testing.T) {
+	newNode := func() testPeer {
+		t.Helper()
+		p := testPeer{tun: tuntest.NewChannelTUN()}
+		<-p.tun.TUN().Events() // Bring the device up explicitly after setting its key.
+		p.dev = NewDevice(p.tun.TUN(), conn.NewDefaultBind(), NewLogger(LogLevelError, ""))
+		t.Cleanup(p.dev.Close)
+		key, err := newPrivateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.dev.SetPrivateKey(key); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.dev.Up(); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	allow := func(local, peer testPeer, prefixes ...string) {
+		t.Helper()
+		cfg := fmt.Sprintf("public_key=%x\nendpoint=127.0.0.1:%d\n", peer.dev.staticIdentity.publicKey, peer.dev.net.port)
+		for _, prefix := range prefixes {
+			cfg += "allowed_ip=" + prefix + "\n"
+		}
+		if err := local.dev.IpcSet(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Send a permitted packet behind any expected drops on the same peer.
+	// Its arrival checks delivery without treating a timeout as a successful drop.
+	check := func(from, to testPeer, want []byte, dropped ...[]byte) {
+		t.Helper()
+		timeout := time.After(5 * time.Second)
+		for _, packet := range append(dropped, want) {
+			select {
+			case from.tun.Outbound <- packet:
+			case <-timeout:
+				t.Fatal("timeout sending packet")
+			}
+		}
+		select {
+		case got := <-to.tun.Inbound:
+			if !bytes.Equal(got, want) {
+				t.Fatalf("received %x, want %x", got, want)
+			}
+		case <-timeout:
+			t.Fatal("timeout receiving packet")
+		}
+	}
+
+	client, a, b := newNode(), newNode(), newNode()
+	for _, gateway := range []testPeer{a, b} {
+		allow(gateway, client, "192.0.2.1/32", "2001:db8::1/128")
+	}
+	local := netip.MustParseAddr("192.0.2.1")
+	remote := netip.MustParseAddr("198.51.100.1")
+	request := tuntest.Ping(remote, local)
+	reply := tuntest.Ping(local, remote)
+	reply6 := make([]byte, 40) // IPv6 with no next header.
+	reply6[0], reply6[6], reply6[7] = 0x60, 59, 64
+	copy(reply6[8:], netip.MustParseAddr("2001:db8:1::1").AsSlice())
+	copy(reply6[24:], netip.MustParseAddr("2001:db8::1").AsSlice())
+	marker := tuntest.Ping(local, netip.MustParseAddr("192.0.2.2"))
+
+	allow(client, a, "192.0.2.2/32")
+	allow(client, b, "0.0.0.0/0", "::/0")
+	check(a, client, marker)
+	check(client, b, request)
+	check(a, client, marker, reply, reply6)
+
+	client.dev.SetAcceptAnySource(true)
+	// Declared lengths must still fit in the authenticated packet.
+	bad4, bad6 := bytes.Clone(reply), bytes.Clone(reply6)
+	bad4[2], bad6[4] = 1, 1
+	check(a, client, reply, bad4)
+	check(a, client, reply6, bad6)
+	// The gateway still checks the client's source.
+	check(client, b, request, tuntest.Ping(remote, remote))
+
+	// After the switch B owns no prefixes but can still deliver replies.
+	allow(client, a, "0.0.0.0/0", "::/0")
+	check(client, a, request)
+	check(b, client, reply)
+	check(b, client, reply6)
+
+	client.dev.SetAcceptAnySource(false)
+	allow(client, b, "0.0.0.0/0", "::/0")
+	check(a, client, marker, reply, reply6)
+	check(b, client, reply)
+}
+
 func TestHandshakeStats(t *testing.T) {
 	pair := genTestPair(t, false)
 	initiator := pair[1].dev.LookupPeer(pair[0].dev.staticIdentity.publicKey)
@@ -296,6 +388,12 @@ func TestConcurrencySafety(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+
+	t.Run("acceptAnySource", func(t *testing.T) {
+		for i := range 1000 {
+			pair[0].dev.SetAcceptAnySource(i%2 == 0)
+		}
+	})
 
 	// Change persistent_keepalive_interval concurrently with tunnel use.
 	t.Run("persistentKeepaliveInterval", func(t *testing.T) {
