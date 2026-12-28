@@ -295,6 +295,36 @@ func TestAcceptAnySource(t *testing.T) {
 	check(b, client, reply)
 }
 
+func TestHandshakeCompleteFunc(t *testing.T) {
+	pair := genTestPair(t, false)
+	var events [2]atomic.Int32
+	for i, end := range pair {
+		want := end.dev.LookupPeer(pair[1-i].dev.staticIdentity.publicKey)
+		end.dev.SetHandshakeCompleteFunc(func(p *Peer) {
+			if p != want || p.lastHandshakeNano.Load() == 0 {
+				t.Error("notification without a confirmed peer")
+			}
+			events[i].Add(1)
+		})
+		// Deriving keys alone does not confirm the responder's session.
+		want.timersSessionDerived()
+		if events[i].Load() != 0 {
+			t.Fatal("premature completion")
+		}
+	}
+	pair.Send(t, Ping, nil)
+	pair.Send(t, Pong, nil)
+	pair.Send(t, Ping, nil)
+	for i, end := range pair {
+		end.dev.SetHandshakeCompleteFunc(nil)
+		p := end.dev.LookupPeer(pair[1-i].dev.staticIdentity.publicKey)
+		p.timersHandshakeComplete()
+		if got := events[i].Load(); got != 1 {
+			t.Errorf("endpoint %d got %d notifications, want 1", i, got)
+		}
+	}
+}
+
 func TestHandshakeStats(t *testing.T) {
 	pair := genTestPair(t, false)
 	initiator := pair[1].dev.LookupPeer(pair[0].dev.staticIdentity.publicKey)

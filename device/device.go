@@ -67,7 +67,8 @@ type Device struct {
 	indexTable    IndexTable
 	cookieChecker CookieChecker
 
-	acceptAnySource atomic.Bool
+	acceptAnySource     atomic.Bool
+	onHandshakeComplete atomic.Pointer[func(*Peer)]
 
 	pool struct {
 		inboundElementsContainer  *WaitPool
@@ -346,6 +347,18 @@ func (device *Device) BatchSize() int {
 // for outgoing packets. Changes take effect on subsequent receive batches.
 func (device *Device) SetAcceptAnySource(accept bool) {
 	device.acceptAnySource.Store(accept)
+}
+
+// SetHandshakeCompleteFunc sets a callback for each confirmed session. It runs
+// on a handshake or receive goroutine and must return promptly without calling
+// back into the device. Pass nil to stop future notifications. Calls already
+// in progress can finish after the callback changes.
+func (device *Device) SetHandshakeCompleteFunc(fn func(*Peer)) {
+	if fn == nil {
+		device.onHandshakeComplete.Store(nil)
+		return
+	}
+	device.onHandshakeComplete.Store(&fn)
 }
 
 func (device *Device) LookupPeer(pk NoisePublicKey) *Peer {
